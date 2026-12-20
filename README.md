@@ -6,7 +6,7 @@ Local, text-only Gemma 4 26B A4B chat for Apple Silicon. The launcher builds a p
 
 ## First run
 
-Use an Apple Silicon Mac with at least 16 GB of memory, macOS 15 or newer and Apple's Command Line Tools. If needed run `xcode-select --install` and complete the installer. Use a GitHub account with access to this private repo. Allow about **55 GB free** for both models, build files and cache, plus room for macOS. Quit other local inference engines before testing on 16 GB.
+Use an Apple Silicon Mac with at least 16 GB of memory, macOS 15 or newer and Apple's Command Line Tools. If needed run `xcode-select --install` and complete the installer. Allow about **55 GB free** for both models, build files and cache, plus room for macOS. Quit other local inference engines before testing on 16 GB.
 
 ```sh
 git clone https://github.com/seanchase-git/strata-gemma26b.git
