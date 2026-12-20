@@ -14,15 +14,16 @@ from urllib.request import build_opener, ProxyHandler
 from urllib.error import URLError
 
 from guard import Guard, shutdown
-from models import DATA, ENGINE, MODELS, POLY, PORT, RUN, build_id, installed, save
+from models import DATA, ENGINE, MODELS, POLY, PORT, RUN, assistant, build_id, installed, save
 
 URL = f"http://127.0.0.1:{PORT}"
 HTTP = build_opener(ProxyHandler({}))
 STOP = DATA / "stop"
+SYSTEM = DATA / "system.txt"
 LOCK = DATA / "session.lock"
 
 
-def config(key, path, context, bench=False, cap=7168):
+def config(key, path, context, bench=False, cap=7168, window=1, swaps=None):
     profile = DATA / ("bench" if bench else "chat") / key
     args = ["--model", str(path), "--max-context", str(context),
             "--expert-profile", str(profile / "experts.txt"), "--prompt-batch", "512",
@@ -32,14 +33,31 @@ def config(key, path, context, bench=False, cap=7168):
             "--skip-weight", "0", "--prompt-cache", "2", "--prompt-cache-every", "0", "--kv", "fp16", "--conversation-cache-mib", "0"]
     # Reduce churn on a 16 GiB machine. Q8 in particular pays heavily for
     # speculative pulls from the SSD when the router guesses incorrectly.
-    if key == "q8":
-        args += ["--expert-swaps", "8"]
+    if swaps is not None or key == "q8":
+        args += ["--expert-swaps", str(8 if swaps is None else swaps)]
+    if window != 1:
+        if window not in (2, 3, 4):
+            raise ValueError("Invalid MTP window")
+        args[args.index("--window")+1] = str(window)
+        args.remove("--no-draft")
+        args += ["--draft-model", str(assistant(key)), "--mtp-window", str(window)]
     return dict(exe=str(ENGINE), args=args, cwd=str(POLY / "engine"),
                 tokenizer=str(RUN / key / "tokenizer"), model_name=f"gemma-4-26b-a4b-{key}",
                 log=str(profile / "engine.log"), lib_dirs=[], port=PORT, host="127.0.0.1",
-                backend="metal", arch="gemma4", mtp=False, parallel=1, reasoning_effort="none",
+                backend="metal", arch="gemma4", mtp=window > 1, drafting="mtp" if window > 1 else "off", parallel=1, reasoning_effort="none",
                 drop_oldest=False, truncate_middle=False, fit_max_tokens=False,
                 open_browser=False, lazy_load=False, idle_unload_s=0)
+
+
+def daily(key, context, baseline):
+    if baseline:
+        return {}
+    options = {}
+    if (RUN / key / "assistant.gguf").exists():
+        options["window"] = 2 if key == "q8" else 4
+    if SYSTEM.is_file():
+        options["prefix_dir"] = DATA / "prefixes" / key / str(context)
+    return options
 
 
 def stop():
@@ -89,9 +107,27 @@ def check(proc):
 
 
 @contextmanager
-def server(key, context, bench=False, join=False):
-    guard = Guard()
-    cfg = config(key, installed(key), context, bench, guard.cap)
+def server(key, context, bench=False, join=False, window=1, prefetch=None, swaps=None, budget=7168, expert_profile=None, batch=512, prefix_dir=None):
+    # Wired allocations can outlive the previous process by a few seconds.
+    # Recheck the full guard before the next benchmark. Never raise its cap.
+    for attempt in range(11):
+        try:
+            guard = Guard()
+            break
+        except RuntimeError:
+            if not bench or attempt == 10 or STOP.exists():
+                raise
+            time.sleep(1)
+    guard.cap = min(guard.cap, budget)
+    cfg = config(key, installed(key), context, bench, guard.cap, window, swaps)
+    if bench:
+        args = cfg["args"]
+        if expert_profile:
+            args[args.index("--expert-profile")+1] = str(expert_profile)
+        args[args.index("--prompt-batch")+1] = str(batch)
+    if prefix_dir is not None:
+        prefix_dir.mkdir(parents=True, exist_ok=True)
+        cfg["args"].extend(["--shared-prefix-mib", "384", "--shared-prefix-dir", str(prefix_dir)])
     if not bench:
         snapshots = DATA / "snapshots" / key / str(context)
         snapshots.mkdir(parents=True, exist_ok=True)
@@ -112,7 +148,9 @@ def server(key, context, bench=False, join=False):
            if not k.startswith(("STRATA_", "POLYSTRATA_", "GEMMA_", "PYTHONPATH", "PYTHONHOME"))}
     # Match the pinned engine's 16 GiB prefill workspace even on larger test Macs.
     env["STRATA_METAL_MAX_READ_MIB"] = "256"
-    if key == "q8":
+    if not bench and SYSTEM.is_file():
+        env["GEMMA_SYSTEM_FILE"] = str(SYSTEM)
+    if prefetch is False or (prefetch is None and key == "q8"):
         env["GEMMA_DEMAND_ONLY"] = "1"
     if join:
         env["GEMMA_JOIN_READS"] = "1"
@@ -149,9 +187,24 @@ def main():
     p.add_argument("--model", choices=MODELS)
     p.add_argument("--context", choices=[16384, 32768, 65536], type=int, default=65536)
     p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--baseline", action="store_true", help="chat without drafting or shared prefix cache")
     p.add_argument("--quick", action="store_true", help="short benchmark only")
     p.add_argument("--join", action="store_true", help="test coalesced gate/up reads")
+    p.add_argument("--mtp-window", type=int, choices=(1, 2, 3, 4), default=1)
+    p.add_argument("--prefetch", action=argparse.BooleanOptionalAction)
+    p.add_argument("--swaps", type=int, choices=(0, 4, 8, 16))
+    p.add_argument("--budget", type=int, choices=(6144, 6656, 7168), default=7168)
+    p.add_argument("--fiction", action="store_true")
+    p.add_argument("--long", action="store_true")
+    p.add_argument("--mid", action="store_true", help="test about 32K tokens at configured capacity")
     args = p.parse_args()
+    if args.baseline and args.action != "chat":
+        p.error("--baseline applies to chat")
+    if sum((args.quick, args.long, args.mid, args.fiction)) > 1:
+        p.error("Choose one benchmark workload")
+    if args.action != "bench" and (args.mtp_window != 1 or args.prefetch is not None or args.swaps is not None
+                                    or args.budget != 7168 or args.fiction or args.long or args.mid):
+        p.error("Experimental options require bench")
     DATA.mkdir(parents=True, exist_ok=True)
     if args.action == "stop":
         return stop()
@@ -167,10 +220,11 @@ def main():
             from benchmark import measure
             return measure(args, server)
         key = args.model or setup["model"]
-        with server(key, args.context, join=args.join) as (proc, _):
+        with server(key, args.context, join=args.join, **daily(key, args.context, args.baseline)) as (proc, _):
             print(f"Chat is ready at {URL}. Leave this window open. Stop.command releases memory.")
             if not args.no_browser:
-                sp.run(["/usr/bin/open", URL])
+                browser = ["-a", "Safari"] if (RUN / "use-safari").exists() else []
+                sp.run(["/usr/bin/open", *browser, URL], check=True)
             while True:
                 check(proc)
                 time.sleep(.3)

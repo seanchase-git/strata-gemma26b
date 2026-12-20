@@ -44,6 +44,16 @@
     <div id="thread" role="log" aria-label="Messages" aria-live="off"></div>
   </section>
   <div id="dock">
+    <details id="instructions">
+      <summary>System prompt <small id="promptState"></small></summary>
+      <textarea id="system" aria-label="System prompt for this chat" placeholder="Instructions for this chat…"></textarea>
+      <div class="actions">
+        <button id="copySystem">Copy</button>
+        <button id="resetSystem">Use default</button>
+        <button id="clearSystem">Clear</button>
+        <small>Edits apply to this chat and can require rereading it.</small>
+      </div>
+    </details>
     <form>
       <textarea rows="2" autofocus aria-label="Message Gemma" placeholder="Message Gemma…" required></textarea>
       <button id="send" type="submit" aria-label="Send message" disabled>↑</button>

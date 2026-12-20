@@ -31,6 +31,64 @@ class Local(unittest.TestCase):
                 self.assertEqual(args[args.index(flag)+1], value)
             self.assertIn("--pool-uncached", args)
 
+    def test_daily_fallback(self):
+        with patch.multiple(gemma, RUN=self.root, SYSTEM=self.root/"default", DATA=self.root):
+            self.assertEqual(gemma.daily("q8", 65536, False), {})
+            (self.root/"default").touch()
+            for key, window in [("q8", 2), ("qat", 4)]:
+                (self.root/key).mkdir()
+                (self.root/key/"assistant.gguf").touch()
+                self.assertEqual(gemma.daily(key, 65536, False),
+                                 dict(window=window, prefix_dir=self.root/"prefixes"/key/"65536"))
+                self.assertEqual(gemma.daily(key, 65536, True), {})
+
+    def test_pressure(self):
+        from unittest.mock import Mock
+        ps = Mock()
+        ps.virtual_memory.return_value.wired = 4<<30
+        ps.swap_memory.return_value.used = 0
+        with patch.dict("sys.modules", psutil=ps), patch("guard.pressure", return_value=4), \
+             patch("guard.wire_limit", return_value=16<<30):
+            with self.assertRaisesRegex(RuntimeError, "critical"):
+                guard.Guard().check()
+
+    def test_mtp_windows(self):
+        for key in models.MODELS:
+            default = gemma.config(key, "model", 65536)
+            self.assertIn("--no-draft", default["args"])
+            self.assertFalse(default["mtp"])
+            with patch("gemma.assistant", return_value=self.root/"draft.gguf") as lookup:
+                for window in (2, 3, 4):
+                    cfg = gemma.config(key, "model", 65536, bench=True, window=window)
+                    lookup.assert_called_with(key)
+                    args = cfg["args"]
+                    self.assertTrue(cfg["mtp"])
+                    self.assertNotIn("--no-draft", args)
+                    self.assertEqual(cfg["drafting"], "mtp")
+                    for flag, value in [("--window", window), ("--mtp-window", window),
+                                        ("--kv", "fp16"), ("--skip-weight", 0), ("--tail-skip", 0),
+                                        ("--lookup", 0), ("--max-context", 65536)]:
+                        self.assertEqual(args[args.index(flag)+1], str(value))
+                with self.assertRaises(ValueError):
+                    gemma.config(key, "model", 65536, window=5)
+
+    def test_assistant_mismatch(self):
+        self.assertNotEqual(models.ASSISTANTS["q8"].digest, models.ASSISTANTS["qat"].digest)
+        with patch.object(models, "RUN", self.root):
+            (self.root/"qat").mkdir()
+            (self.root/"qat/assistant.gguf").write_bytes(b"wrong")
+            with self.assertRaises(RuntimeError):
+                models.assistant("qat")
+
+    def test_speculation(self):
+        data = benchmark.speculation("GEMMA_SPEC 4 3 20 7 62")
+        self.assertEqual(data["acceptance_pct"], 75)
+        self.assertEqual(data["prefetch_used"], 7)
+        self.assertIsNone(benchmark.speculation("GEMMA_SPEC 0 0 0 0 0")["acceptance_pct"])
+        for invalid in ("", "GEMMA_SPEC 2 3 0 0 0"):
+            with self.assertRaises(RuntimeError):
+                benchmark.speculation(invalid)
+
     def test_lock(self):
         with patch.multiple(gemma, DATA=self.root, LOCK=self.root/"lock", STOP=self.root/"stop"):
             with gemma.ownership():

@@ -1,4 +1,5 @@
 """Keep our own child within the room macOS reports. Never change system settings."""
+import ctypes
 import signal
 import subprocess
 import time
@@ -22,6 +23,17 @@ def wire_limit():
         raise RuntimeError("macOS did not report its wired memory limit. Gemma could not start safely.") from exc
 
 
+def pressure():
+    # XNU pressure flags, also used by the Metal balanced allocator.
+    value = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    query = getattr(ctypes.CDLL(None), "sysctlbyname", None)
+    if query and not query(b"kern.memorystatus_vm_pressure_level", ctypes.byref(value),
+                           ctypes.byref(size), None, 0):
+        return value.value
+    return 0
+
+
 class Guard:
     def __init__(self):
         import psutil
@@ -29,6 +41,8 @@ class Guard:
         self.limit = wire_limit()
         self.cap = budget(self.limit, psutil.virtual_memory().wired)
         self.low_swap = psutil.swap_memory().used
+        self.peak_growth = 0
+        self.peak_pressure = 0
         self.last = 0
         self.busy_since = None
 
@@ -39,6 +53,11 @@ class Guard:
         self.last = now
         swap = self.ps.swap_memory().used
         self.low_swap = min(self.low_swap, swap)
+        level = pressure()
+        self.peak_pressure = max(self.peak_pressure, level)
+        self.peak_growth = max(self.peak_growth, swap - self.low_swap)
+        if level >= 4:
+            raise RuntimeError("Gemma stopped because macOS reported critical memory pressure.")
         room = self.limit - self.ps.virtual_memory().wired
         if room > 384*MIB and swap - self.low_swap < 512*MIB:
             self.busy_since = None

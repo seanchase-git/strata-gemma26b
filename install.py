@@ -8,7 +8,7 @@ import sys
 import zipfile
 
 from cache_policy import cache_template
-from models import DATA, MODELS, POLY, REV, ROOT, RUN, build_id, identity, save, sha
+from models import ASSISTANTS, DATA, MODELS, POLY, REV, ROOT, RUN, build_id, identity, save, sha
 
 
 def run(*args, **kwargs):
@@ -87,7 +87,14 @@ def prepare(key):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=[*MODELS, "both"], default="both")
+    parser.add_argument("--assistants", action="store_true", help="only fetch optional MTP weights")
     args = parser.parse_args()
+    if args.assistants:
+        for key, model in ASSISTANTS.items():
+            if args.model in ("both", key):
+                (RUN/key).mkdir(exist_ok=True)
+                download(RUN/key/"assistant.gguf", model.url, model.digest, model.size)
+        return
     chip = sp.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
     ram = int(sp.check_output(["sysctl", "-n", "hw.memsize"]))
     print(f"{chip} · {ram/2**30:g} GiB unified memory")

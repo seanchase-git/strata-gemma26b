@@ -72,3 +72,23 @@ def build_id():
                  ROOT/"patches/gemma.patch", *sorted((ROOT/"web").glob("gemma.*"))]:
         h.update(path.read_bytes())
     return h.hexdigest()
+
+
+# Separate releases with identical upstream filenames. Hashes from the pinned
+# PolyStrata terminal/setup.py catalog. Keep them outside the target registry.
+ASSISTANTS = {
+    "q8": Model("unsloth/gemma-4-26B-A4B-it-GGUF", "main",
+                "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf", 461766816,
+                "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b"),
+    "qat": Model("unsloth/gemma-4-26B-A4B-it-qat-GGUF", "main",
+                 "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf", 461785600,
+                 "75f58e20c32281d1adc086c0569d53f147e8d81a7b8493cf4a73a028415f67af"),
+}
+
+
+def assistant(key):
+    m = ASSISTANTS[key]
+    path = RUN / key / "assistant.gguf"
+    if not path.is_file() or path.stat().st_size != m.size or sha(path) != m.digest:
+        raise RuntimeError(f"Missing or invalid {key} assistant. Run .runtime/venv/bin/python install.py --assistants")
+    return path

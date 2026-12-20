@@ -128,10 +128,18 @@ index effe4b3..f020bf9 100644
 +    }
 +}
 diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
-index ac6c609..3facf59 100644
+index ac6c609..1a6c0aa 100644
 --- a/engine/src/poly/engine.cpp
 +++ b/engine/src/poly/engine.cpp
-@@ -12989,7 +12989,12 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
+@@ -9889,6 +9889,7 @@ void Engine::follow(int written) {
+                 pool_sizes_[pool_size_of_[(size_t) s.il]].nprot -= pool_prot_[v];
+                 pool_prot_[v] = 0;
+                 pool_of_[(size_t) s.il * ne + (size_t) s.e] = -1;
++                pool_guess_[v] = -1;
+                 pool_who_[v] = -1;
+                 s.from = -1;
+                 // the expert the cache gave up for it, if it is still the CPU's and of the slot's size
+@@ -12989,7 +12990,12 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
          thread_local Fds raw;
          auto it = raw.fd.find(v->path);
          if (it == raw.fd.end()) it = raw.fd.emplace(v->path, open_uncached(v->path.c_str())).first;
@@ -145,7 +153,7 @@ index ac6c609..3facf59 100644
      }
      auto it = mine.fd.find(v->path);
      if (it == mine.fd.end()) it = mine.fd.emplace(v->path, ::open(v->path.c_str(), O_RDONLY | O_CLOEXEC)).first;
-@@ -13004,7 +13009,10 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
+@@ -13004,7 +13010,10 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
  }
  
  const Stats& Engine::stats() const {
@@ -157,7 +165,24 @@ index ac6c609..3facf59 100644
      all_stats_.warm_pin_swaps = warm_pin_swaps_.load(std::memory_order_relaxed);
      all_stats_.htod_bytes += swap_htod_bytes_.load(std::memory_order_relaxed);
      all_stats_.htod_count += swap_htod_count_.load(std::memory_order_relaxed);
-@@ -13855,7 +13863,9 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
+@@ -13542,6 +13551,8 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
+             pool_who_[v] = (int64_t) x;
+             pool_of_[x] = (int32_t) v;
+             pool_tick_[v] = pool_now_ + 4;
++            pool_guess_[v] = (int64_t) x;
++            ++stats_.pool_guesses;
+             pool_queue(L, e, (int32_t) v);
+             if (++queued == k) return;   // one layer budget across all rows; pool_of_ deduplicates
+         }
+@@ -13841,6 +13852,7 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
+     pool_of_ = std::move(of);
+     pool_who_ = std::move(who);
+     pool_tick_ = std::move(tick);
++    pool_guess_.assign(pool_tick_.size(), -1);
+     pool_ref_ = std::move(ref);
+     pool_prot_ = std::move(prot);
+     pool_pin_ = std::move(pin);
+@@ -13855,7 +13867,9 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
  
      // the next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well
      const bool was_off = prefetch_k_ == 0;
@@ -168,7 +193,23 @@ index ac6c609..3facf59 100644
      // Lazy activation after graphs were recorded with prefetch_k_ == 0: invalidate stale head recordings
      // so moe_router() re-captures the next-layer ahead copy into h_ahead_.
      if (was_off && (!rec_made_.empty() || !step_used_.empty())) {
-@@ -14394,10 +14404,14 @@ void Engine::pool_enqueue_locked(const Layer& L, size_t e, int32_t s, bool first
+@@ -13978,6 +13992,7 @@ void Engine::pool_fill() {
+         if (k == z.first + z.n) continue;
+         ++next[c];
+         if (pool_who_[k] >= 0) pool_of_[(size_t) pool_who_[k]] = -1;
++        pool_guess_[k] = -1;
+         pool_who_[k] = (int64_t) x;
+         pool_of_[x] = (int32_t) k;
+         pool_prot_[k] = k - z.first < z.prot_max;   // the profile's most used start held
+@@ -14181,6 +14196,7 @@ void Engine::pool_reseed() {
+         const size_t v = free[c].back();
+         free[c].pop_back();
+         if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
++        pool_guess_[v] = -1;
+         pool_who_[v] = (int64_t) x;
+         pool_of_[x] = (int32_t) v;
+         pool_prot_[v] = 1;
+@@ -14394,10 +14410,14 @@ void Engine::pool_enqueue_locked(const Layer& L, size_t e, int32_t s, bool first
      const std::pair<uint8_t*, const uint8_t*> part[3] = {{p, L.exp_gate + e * L.gu_stride},
                                                           {p + L.gu_bytes, L.exp_up + e * L.u_stride},
                                                           {p + L.gu2(), L.exp_down + e * L.d_bytes}};
@@ -185,7 +226,16 @@ index ac6c609..3facf59 100644
      PoolJob jobs[kMost];
      int n = 0;
      for (int k = 0; k < 3; ++k)
-@@ -14613,8 +14627,10 @@ const uint8_t* Engine::pool_has(int il, int e) const {
+@@ -14595,6 +14615,8 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
+             s = (int32_t) v;
+             pool_reads_.push_back({e, s, false});
+         }
++        else if (pool_guess_[(size_t) s] == (int64_t) ((size_t) il * ne + e)) ++stats_.pool_matches;
++        pool_guess_[(size_t) s] = -1;
+         pool_tick_[(size_t) s] = pool_now_;
+         pool_ref_[(size_t) s] = 1;
+         uint8_t* p = pool_at((size_t) s);
+@@ -14613,8 +14635,10 @@ const uint8_t* Engine::pool_has(int il, int e) const {
  
  void Engine::pool_read(const Layer& L, PoolRead& r) {
      uint8_t* p = pool_at((size_t) r.s);
@@ -199,18 +249,19 @@ index ac6c609..3facf59 100644
  }
  
 diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
-index a7deac2..c9f0698 100644
+index a7deac2..8bc382b 100644
 --- a/engine/src/poly/engine.hpp
 +++ b/engine/src/poly/engine.hpp
-@@ -390,6 +390,7 @@ struct Layer {
+@@ -390,6 +390,8 @@ struct Layer {
  /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
  /// (gpu_experts, cpu_experts), and in a prompt batch from the cache or the staging buffer (batch_*).
  struct Stats {
++    uint64_t pool_guesses = 0, pool_matches = 0;
 +    uint64_t raw_bytes = 0, fallback_bytes = 0, raw_reads = 0;
      int64_t tokens = 0, gpu_experts = 0, cpu_experts = 0, batch_cached = 0, batch_staged = 0;
      int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
      int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
-@@ -3007,6 +3008,7 @@ protected:
+@@ -3007,6 +3009,7 @@ protected:
      std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
      bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
      size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the GGUF slots take
@@ -218,14 +269,27 @@ index a7deac2..c9f0698 100644
      bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
      bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)
      int stage_uncached_env_ = -1;         ///< STRATA_POLY_STAGE_UNCACHED (-1=auto, 0=off, 1=on)
+@@ -3016,6 +3019,7 @@ protected:
+     const uint8_t* pool_has(int il, int e) const;
+     std::vector<int32_t> pool_of_;      ///< per (layer, expert): its slot, or -1
+     std::vector<int64_t> pool_who_;     ///< per slot: layer * n_expert + expert, or -1
++    std::vector<int64_t> pool_guess_;   ///< queued read awaiting first demand, by pool slot
+     std::vector<uint64_t> pool_tick_;   ///< per slot: the call that used it last
+     std::vector<uint8_t> pool_ref_;     ///< per slot: used since pool_victim()'s hand came by
+     // An expert read into a slot (missed, or read ahead) is on trial until a later call uses it, which holds it
 diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
-index bcdce1b..1b0cb2e 100644
+index bcdce1b..796217f 100644
 --- a/engine/src/poly/main.cpp
 +++ b/engine/src/poly/main.cpp
-@@ -6094,6 +6094,12 @@ int serve(Session& ss) {
+@@ -6094,6 +6094,17 @@ int serve(Session& ss) {
          // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
          const long long hits = now.gpu_experts - before.gpu_experts;
          const long long misses = now.cpu_experts - before.cpu_experts;
++        std::fprintf(stderr, "GEMMA_SPEC %lld %lld %llu %llu %lld\n",
++                     (long long) r.guessed, (long long) r.guessed_right,
++                     (unsigned long long) (now.pool_guesses - before.pool_guesses),
++                     (unsigned long long) (now.pool_matches - before.pool_matches),
++                     (long long) (now.swapped_experts - before.swapped_experts));
 +        std::fprintf(stderr, "GEMMA_IO %llu %llu %llu %lld %lld %lld %lld\n",
 +                     (unsigned long long)(now.raw_bytes - before.raw_bytes),
 +                     (unsigned long long)(now.raw_reads - before.raw_reads),
@@ -236,7 +300,7 @@ index bcdce1b..1b0cb2e 100644
                      r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                      (long long) r.resume, hits, hits + misses, (long long) r.read);
 diff --git a/terminal/serve/server.py b/terminal/serve/server.py
-index 34b893e..a6dce9e 100644
+index 34b893e..ca1b9ba 100644
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
 @@ -9181,6 +9181,16 @@ class Service:
@@ -269,7 +333,35 @@ index 34b893e..a6dce9e 100644
                  except SessionRefused as e:
                      body = error(e.status, str(e))
                      body[1]["error"]["kind"] = e.kind
-@@ -14829,11 +14845,12 @@ def make_handler(svc: Service):
+@@ -12497,6 +12513,18 @@ class Service:
+         # apps; the request's own fields win over all of them
+         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
+         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
++        # Only persist the common default instructions. Custom chat settings
++        # and tool schemas must not become separate shared disk entries.
++        system_file = os.getenv("GEMMA_SYSTEM_FILE")
++        default_prefix = False
++        turns = (sampling or {}).get("messages")
++        if system_file and not tools and isinstance(turns, list) and turns and isinstance(turns[0], dict):
++            try:
++                default_prefix = (turns[0].get("role") == "system" and
++                                  turns[0].get("content") == Path(system_file).read_text(encoding="utf-8-sig") and
++                                  all(isinstance(t, dict) and t.get("role") in ("user", "assistant") for t in turns[1:]))
++            except (OSError, UnicodeError):
++                pass
+         explicit_thinking = self._explicitly_asked_thinking(sampling)
+         raw_grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
+         is_tool_grammar = False
+@@ -12843,7 +12871,7 @@ class Service:
+                                            and int(eng_info.get("shared_prefix_mib") or 0) > 0)
+                             want_radix = (eng_info.get("radix_prefix") == 1
+                                           and not getattr(self.engine, "split_engine", False))
+-                            if want_prefix:
++                            if want_prefix and default_prefix:
+                                 end = self._system_turn_end(prompt)
+                                 if end is not None and 256 <= end < len(prompt) - 1:
+                                     prefix_at = end
+@@ -14829,11 +14857,12 @@ def make_handler(svc: Service):
                  if self._authorized():
                      self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                  return
@@ -285,3 +377,20 @@ index 34b893e..a6dce9e 100644
                      self.send_header("Content-Security-Policy", PAGE_CSP)     # the page has no frames
                  self.send_header("Content-Length", str(len(body)))
                  self.end_headers()
+@@ -15063,6 +15092,16 @@ def make_handler(svc: Service):
+                     except EngineDied as e:
+                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                     return
++                if path == "/gemma/system":
++                    if not self._own_page("system prompts can be read"):
++                        return
++                    if self.headers.get("Host") not in ("127.0.0.1:8765", "localhost:8765"):
++                        self._json(403, {"error": {"message": "Use the local chat address."}})
++                        return
++                    filename = os.getenv("GEMMA_SYSTEM_FILE")
++                    prompt = Path(filename).read_text(encoding="utf-8-sig") if filename else ""
++                    self._json(200, {"prompt": prompt})
++                    return
+                 if path == "/v1/cache/flush":
+                     if not self._own_page("cached conversations can be flushed"):
+                         return

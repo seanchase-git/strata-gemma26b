@@ -1,9 +1,11 @@
 "use strict";
 const $ = selector => document.querySelector(selector);
-const box = $("textarea"), send = $("#send"), stopButton = $("#cancel");
+const box = $("form textarea"), send = $("#send"), stopButton = $("#cancel");
 const statusLine = $("#status"), scrollArea = $("#scroll");
 const storageKey = "strata-gemma.history.1";
 let chats = [], current, active, ready = false, capacity = 0;
+const instructions = $("#system");
+let defaultPrompt = "";
 let saved = true, hotChat, modelKey;
 async function snapshot(id, action) {
   const response = await fetch("/slots/0?action=" + action, {
@@ -37,6 +39,8 @@ function node(tag, value, className = "") {
 }
 
 function controls() {
+  instructions.disabled = !ready || Boolean(active);
+  $("#clearSystem").disabled = $("#resetSystem").disabled = instructions.disabled;
   send.disabled = !ready || !box.value.trim() || Boolean(active);
   send.hidden = Boolean(active);
   stopButton.hidden = !active;
@@ -112,7 +116,9 @@ function resize() {
 
 function select(chat) {
   if (active) return;
-  current = chat || {messages: []};
+  current = chat || {messages: [], system: defaultPrompt};
+  $("#instructions").open = false;
+  showSystem();
   current.id ||= crypto.randomUUID().replaceAll("-", "");
   box.value = "";
   statusLine.textContent = ready ? "On this Mac" : "Connecting…";
@@ -202,7 +208,8 @@ async function generate(retry) {
     }
     hotChat = null;
     timer = setInterval(readingProgress, 2000, active.signal, answer);
-    const stats = await stream(turn, active.signal, piece => {
+    const messages = current.system?.trim() ? [{role:"system", content:current.system}, ...turn] : turn;
+    const stats = await stream(messages, active.signal, piece => {
       clearInterval(timer);
       const follow = scrollArea.scrollHeight-scrollArea.scrollTop-scrollArea.clientHeight < 90;
       answer.content += piece;
@@ -253,6 +260,37 @@ async function generate(retry) {
   }
 }
 
+function showSystem() {
+  instructions.value = current.system || "";
+  $("#promptState").textContent = instructions.value.trim() ? "· On" : "· Off";
+  $("#copySystem").textContent = "Copy";
+}
+
+function setSystem(value) {
+  if (active || !ready || value === current.system) return;
+  current.system = value;
+  current.meter = "";
+  $("#meter").textContent = "";
+  // Keep the files for explicit deletion and quota management. A changed
+  // prefix needs a fresh checkpoint on the next successful response.
+  if (current.snapshots) current.snapshots = {};
+  hotChat = null;
+  showSystem();
+  if (current.messages.length) persist();
+}
+
+instructions.oninput = () => setSystem(instructions.value);
+$("#copySystem").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(instructions.value);
+    $("#copySystem").textContent = "Copied";
+  } catch {
+    instructions.select();
+    $("#copySystem").textContent = "Press ⌘C";
+  }
+};
+$("#resetSystem").onclick = () => setSystem(defaultPrompt);
+$("#clearSystem").onclick = () => setSystem("");
 $("#new").onclick = () => select();
 $("#toggle").onclick = () => document.body.classList.toggle("hide");
 stopButton.onclick = () => active?.abort();
@@ -266,8 +304,17 @@ box.onkeydown = e => {
 };
 select(chats[0]);
 if (!saved) persist();
-fetch("/health").then(r => r.json()).then(info => {
+fetch("/health").then(r => r.json()).then(async info => {
   if (!info.loaded) throw Error();
+  const response = await fetch("/gemma/system", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:"{}", cache:"no-store"
+  });
+  if (!response.ok) throw Error("Could not load the default system prompt");
+  defaultPrompt = (await response.json()).prompt;
+  if (!current.messages.length) {
+    current.system = defaultPrompt;
+    showSystem();
+  }
   capacity = info.max_context;
   modelKey = info.model + "/" + capacity;
   $("#model").textContent = "26B · " + info.model.split("-").pop().toUpperCase() + " · " + capacity/1024 + "K";
