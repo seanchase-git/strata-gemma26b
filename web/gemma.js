@@ -44,14 +44,14 @@ function controls() {
   send.disabled = !ready || !box.value.trim() || Boolean(active);
   send.hidden = Boolean(active);
   stopButton.hidden = !active;
-  document.querySelectorAll("#new, nav button, .retry").forEach(b => b.disabled = Boolean(active));
+  document.querySelectorAll("#new, nav button, #thread .change").forEach(b => b.disabled = Boolean(active) || !ready);
 }
 
 function sidebar() {
   $("#history").replaceChildren();
   for (const chat of chats) {
     const row = node("div", "", "entry" + (chat === current ? " active" : ""));
-    const title = chat.messages[0].content.slice(0, 70);
+    const title = (chat.revision ? "Revision · " : "") + chat.messages[0].content.slice(0, 70);
     const open = node("button", title);
     open.title = title;
     open.onclick = () => select(chat);
@@ -79,29 +79,103 @@ function sidebar() {
 
 function bottom() { scrollArea.scrollTop = scrollArea.scrollHeight; }
 
+const editor = $("#editor"), revision = $("#revision"), resend = $("#resend");
+function editMessage(index, text) {
+  if (active || !ready) return;
+  revision.value = text;
+  $("#editNote").textContent = hasLaterTurns(index)
+    ? "This starts a new version here. The original chat and later messages stay in the sidebar."
+    : "A new reply will replace the current one. Press ⌘Enter to resend.";
+  revision.oninput();
+  resend.onclick = () => {
+    if (!revision.value.trim()) return;
+    editor.close();
+    return generate(false, index);
+  };
+  editor.showModal();
+  revision.focus();
+}
+
+function hasLaterTurns(index) {
+  return current.messages.slice(index + 1).some(m => m.role === "user");
+}
+
+$("#discard").onclick = () => editor.close();
+revision.oninput = () => { resend.disabled = !revision.value.trim(); };
+revision.onkeydown = e => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+    e.preventDefault();
+    resend.click();
+  }
+};
+
+async function deleteMessage(index) {
+  if (active || !ready) return;
+  const messages = current.messages.slice();
+  const pair = messages[index].role === "user" && messages[index+1]?.role === "assistant";
+  const count = pair ? 2 : 1;
+  const question = pair ? "Delete this message and Gemma’s reply?" : "Delete this message?";
+  if (!confirm(question + (index + count < messages.length ? " Later messages will stay." : ""))) return;
+  messages.splice(index, count);
+  const updated = {...current, messages, meter:"", snapshots:undefined};
+  const next = chats.flatMap(c => c !== current ? [c] : messages.length ? [updated] : []);
+  try {
+    if (!saved) throw Error();
+    localStorage.setItem(storageKey, JSON.stringify(next));
+  } catch {
+    statusLine.textContent = "Could not save the change. Your message is still here.";
+    return;
+  }
+  const old = current;
+  chats = next;
+  current = updated;
+  hotChat = null;
+  $("#meter").textContent = "";
+  statusLine.textContent = "Deleted.";
+  draw();
+  if (old.snapshots) {
+    // Prevent a new turn from writing a fresh snapshot until cleanup ends.
+    active = new AbortController();
+    controls();
+    stopButton.hidden = true;
+    if (!await snapshot(old.id, "delete").catch(() => false))
+      statusLine.textContent = "Deleted from chat. Could not clear the disk cache.";
+    active = null;
+    controls();
+  }
+  box.focus();
+}
+
 function draw() {
   $("#thread").replaceChildren();
   $("main").classList.toggle("empty", !current.messages.length);
-  for (const m of current.messages) {
+  for (const [index, m] of current.messages.entries()) {
     const article = node("article", "", m.role);
     article.setAttribute("aria-label", m.role === "user" ? "You" : "Gemma");
     const body = node("div", m.content, "body");
     article.append(body);
-    if (m.role === "assistant") {
-      const actions = node("div", "", "actions");
+    const actions = node("div", "", "actions");
+    if (m.role === "user") {
+      const edit = node("button", "Edit & Resend", "change");
+      edit.onclick = () => editMessage(index, m.content);
+      actions.append(edit);
+    } else {
       const copy = node("button", "Copy");
       copy.onclick = async () => {
         try { await navigator.clipboard.writeText(m.content); copy.textContent = "Copied"; }
         catch { copy.textContent = "Select the text to copy"; }
       };
       actions.append(copy);
-      if (m === current.messages.at(-1)) {
-        const retry = node("button", "Try again", "retry");
+      if (m === current.messages.at(-1) && current.messages[index-1]?.role === "user") {
+        const retry = node("button", "Try again", "change");
         retry.onclick = () => generate(true);
         actions.append(retry);
       }
-      article.append(actions);
     }
+    const remove = node("button", "Delete", "change");
+    remove.onclick = () => deleteMessage(index);
+    actions.append(remove);
+    article.append(actions);
     $("#thread").append(article);
   }
   sidebar();
@@ -179,17 +253,29 @@ async function readingProgress(signal, answer) {
   } catch { /* The completion stream reports connection failures. */ }
 }
 
-async function generate(retry) {
+async function generate(retry, editIndex = null) {
   if (active || !ready) return;
-  const id = current.id;
-  const input = retry ? current.messages.at(-2).content : box.value.trim();
+  const editing = editIndex !== null;
+  const original = current;
+  const fork = editing && hasLaterTurns(editIndex);
+  const input = editing ? revision.value.trim() : retry ? current.messages.at(-2).content : box.value.trim();
   if (!input) return;
   const previous = current.messages.slice();
-  const turn = retry ? previous.slice(0, -1) : [...previous, {role:"user", content:input}];
+  const prefix = editing ? previous.slice(0, editIndex) : previous;
+  const turn = retry ? previous.slice(0, -1) : [...prefix, {role:"user", content:input}];
+  // Keep the saved transcript untouched while the replacement streams.
+  if (editing) {
+    current = {...original, meter:"", snapshots:original.snapshots && !fork ? {} : undefined};
+    if (fork) {
+      current.id = crypto.randomUUID().replaceAll("-", "");
+      current.revision = true;
+    }
+  }
+  const id = current.id;
   const answer = {role:"assistant", content:""};
   active = new AbortController();
   current.messages = [...turn, answer];
-  if (!retry) box.value = "";
+  if (!retry && !editing) box.value = "";
   resize();
   draw();
   bottom();
@@ -198,11 +284,11 @@ async function generate(retry) {
   statusLine.textContent = "Reading…";
   $("#meter").textContent = "";
   try {
-    if (hotChat !== id && current.snapshots?.[modelKey]) {
+    if (hotChat !== original.id && original.snapshots?.[modelKey]) {
       statusLine.textContent = "Restoring conversation…";
-      const restored = await snapshot(id, "restore").catch(() => false);
+      const restored = await snapshot(original.id, "restore").catch(() => false);
       // A quota eviction is harmless. Rebuild the snapshot on this turn.
-      if (!restored) delete current.snapshots[modelKey];
+      if (!restored && !editing) delete current.snapshots[modelKey];
       if (active.signal.aborted) throw Error();
       statusLine.textContent = "Reading…";
     }
@@ -242,14 +328,17 @@ async function generate(retry) {
   } catch (e) {
     current.meter = "";
     statusLine.textContent = active.signal.aborted ? "Stopped." : e.message;
-    if (!answer.content) {
+    if (editing) {
+      current = original;
+      hotChat = null;
+    } else if (!answer.content) {
       current.messages = previous;
       if (!retry) box.value = input;
     }
   } finally {
     clearInterval(timer);
-    if (answer.content) {
-      chats = [current, ...chats.filter(c => c !== current)];
+    if (answer.content && (!editing || current !== original)) {
+      chats = [current, ...chats.filter(c => fork || c !== original)];
       persist();
     }
     active = null;
@@ -257,6 +346,7 @@ async function generate(retry) {
     draw();
     resize();
     box.focus();
+    if (editing && current === original) editMessage(editIndex, input);
   }
 }
 

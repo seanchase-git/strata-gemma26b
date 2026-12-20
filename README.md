@@ -31,6 +31,12 @@ The chat launcher uses window 2 for Q8 and 4 for QAT when the corresponding assi
 * 65,536 tokens include the reply and chat markers. Long first reads can take minutes. For more headroom try `./Gemma.command --context 32768` or `16384`. The launcher rejects overlong prompts and never silently switches models. If memory protection stops a run, close other large apps and retry with a shorter context.
 * To keep an existing client, use the OpenAI-compatible base `http://127.0.0.1:8765/v1`, model `gemma-4-26b-a4b-q8` or `gemma-4-26b-a4b-qat`, and `--no-browser`. No API key is configured. Send the same complete history on each turn. The integrated browser client manages disk snapshots. The upstream monitor is at [/monitor](http://127.0.0.1:8765/monitor).
 
+## Correct a message
+
+Wait for the reply to finish or stop it. **Edit & Resend** opens your message for correction. **Resend** (⌘Enter) generates a replacement, leaving any unsent draft in the message box. Cancel closes the editor. If generation fails during an edit, the original exchange stays intact. Editing before a later user turn creates a separate **Revision** in the sidebar and keeps the old conversation.
+
+**Delete** on a user message removes it and its immediate reply after confirmation. On Gemma’s message it removes only that reply. Later messages stay in the chat. The sidebar × deletes the entire conversation. Changes can require rereading the transcript from the first changed token. A saved checkpoint for a deleted exchange is cleared, and the next successful long reply can create a fresh one.
+
 ## System prompt
 
 Expand **System prompt** above the message box. Type or paste instructions, copy them with **Copy**, choose **Clear** for no instructions or **Use default** to reset this conversation. The prompt counts toward context and is stored in this browser with the chat after the first answer. Edits to a saved chat apply on its next request. They do not rewrite earlier messages. A changed prefix may require rereading the chat. Existing chats without instructions keep that behavior.

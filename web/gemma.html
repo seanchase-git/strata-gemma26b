@@ -62,5 +62,14 @@
     <footer><span id="status" role="status"></span><span id="meter"></span></footer>
   </div>
 </main>
+<dialog id="editor" aria-labelledby="editTitle">
+  <h2 id="editTitle">Edit message</h2>
+  <textarea id="revision" aria-label="Revised message" rows="7"></textarea>
+  <p id="editNote"></p>
+  <div class="actions">
+    <button id="discard">Cancel</button>
+    <button id="resend">Resend</button>
+  </div>
+</dialog>
 </body>
 </html>
