@@ -64,3 +64,7 @@ The 65,003-token synthetic recall request on Q8 window 2 took 481.43 s to first 
 ### System and conversation caches
 
 In an isolated Q8 window-2 check with a fresh expert profile, a new scene took 29.92 s to first text. A second scene reused 3,596 system-prefix tokens and started in 3.62 s. The engine wrote a 270 MiB shared cache. A different scene after a server restart reused the same prefix and started in 3.31 s. These times exclude server startup. A separate saved conversation restored all 3,707 tokens in 403 ms and the request reused them with 2.06 s to first text. Peak sampled footprint reached 8,759 MiB. Use `PYTHONPATH=. .runtime/venv/bin/python tests/prefix_smoke.py` with the installed ~3,600-token default to check this path. It uses temporary conversation and cache directories.
+
+### IQ4_XS compatibility check
+
+The existing Bartowski IQ4_XS matched the pinned release. One 237-token smoke prompt with 64 output tokens on Strata, before changing the sampler, measured 9.8 tok/s and 2.56 s to first text. The follow-up reused 300/325 tokens and started in 0.87 s. Both recalled the word. Peak sampled footprint was 8,248 MiB with zero observed swap growth. This does not establish sustained speed or a writing preference. The earlier recommendation code had no IQ4 branch. New benchmark runs use the revised interactive sampling settings and seed 391.

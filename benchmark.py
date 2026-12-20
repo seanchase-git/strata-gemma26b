@@ -9,9 +9,10 @@ import time
 from urllib.request import Request
 
 
-from models import DATA, MODELS, REV, RUN, save
+from models import ASSISTANTS, DATA, MODELS, REV, RUN, save
 
 MIB = 1 << 20
+SAMPLING = dict(temperature=1.0, top_p=0.95, top_k=64, min_p=0.05, repetition_penalty=1.05, seed=391)
 IO = re.compile(r"^GEMMA_IO (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", re.M)
 QUESTION = "The keeper's secret word is marigold. Remember it. "
 PROMPT = "What is the secret word? Start with it, then write a 300-word scene about a lighthouse in a storm."
@@ -42,7 +43,7 @@ def speculation(log):
 
 def request(messages, count, on_first=None):
     from gemma import HTTP, URL
-    body = dict(messages=messages, temperature=0.9, top_p=0.95, top_k=64, seed=391, max_tokens=count, stream=True,
+    body = dict(messages=messages, **SAMPLING, max_tokens=count, stream=True,
                 stream_options={"include_usage": True}, reasoning_effort="none")
     req = Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     start = time.monotonic()
@@ -169,6 +170,8 @@ def recommendation(rows, expected):
             usable[key] = min(r["tps"] for r in group)
     if usable.get("q8", 0) >= 8:
         return "Q8 met the writing speed goal in the measured cases."
+    if usable.get("iq4", 0) >= 8:
+        return "IQ4 met the writing speed goal in the measured cases."
     if usable.get("qat", 0) >= 8:
         return "Try QAT.command for speed. Q8 remains selectable."
     return "No tested profile cleared every writing target. Check the measurements before choosing."
@@ -177,6 +180,12 @@ def recommendation(rows, expected):
 def measure(args, server):
     import psutil
     keys = [args.model] if args.model else [k for k in MODELS if (RUN/k/"verified.json").exists()]
+    if args.mtp_window > 1:
+        if args.model and args.model not in ASSISTANTS:
+            raise ValueError("No assistant configured for this model")
+        keys = [k for k in keys if k in ASSISTANTS]
+        if not keys:
+            raise ValueError("No installed targets support drafting")
     sizes = [256] if args.quick else sorted({2048, 8192, min(32768, args.context), args.context})
     if args.long:
         sizes = [args.context]
@@ -190,7 +199,7 @@ def measure(args, server):
     path = DATA / ("benchmark-" + time.strftime("%Y%m%d-%H%M%S") + ".json")
     report = dict(chip=subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
                   ram_gib=psutil.virtual_memory().total/2**30, macOS=platform.mac_ver()[0], revision=REV,
-                  temperature=0.9, top_p=0.95, top_k=64, seed=391, thinking=False,
+                  **SAMPLING, thinking=False,
                   window=args.mtp_window, prefetch=args.prefetch, swaps=args.swaps, fiction=args.fiction,
                   system_chars=len(system) if args.fiction else 0, context=args.context, quick=args.quick, joined=args.join, rows=[], complete=False)
     print(f"Results saved as each request finishes in {path}")

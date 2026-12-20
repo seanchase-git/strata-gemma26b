@@ -24,12 +24,18 @@ For this 16 GiB machine we use native target-verified drafting. After setup, run
 
 The chat launcher uses window 2 for Q8 and 4 for QAT when the corresponding assistant is installed. Without that file the original decoding path is used. A corrupt file is rejected. `./Gemma.command --baseline` or `./QAT.command --baseline` bypasses both drafting and the new shared-prefix cache. The original live and conversation caches remain available.
 
+## Optional IQ4_XS
+
+`./Setup.command --model iq4` selects Bartowski IQ4_XS, using the matching file under `~/Models/gemma4-26b` if available. Regular setup still installs Q8 and QAT. IQ4 runs without drafting. To compare installed models, stop the current server and double-click **IQ4.command**, **Q8.command** or **QAT.command**. These launchers make a one-session choice.
+
 ## Daily use
 
+The browser sends the former llama.cpp writing settings with temperature 1.0, top-p 0.95, top-k 64, min-p 0.05, repetition penalty 1.05 and thinking off. PolyStrata uses its own sampler and a default 64-token repetition window. Identical settings do not guarantee identical prose. The original blind evaluation and recorded laptop results used temperature 0.9. The historical `writing.py` evaluation retains its original settings.
+
 * Double-click **Gemma.command** in Finder. Leave Terminal open. Chat opens at [127.0.0.1:8765](http://127.0.0.1:8765/). Enter sends and Shift+Enter adds a line. Copy, retry or stop an answer in the page.
-* **Stop.command** releases the engine and memory. Closing a browser tab leaves it running. Stop before starting **QAT.command** or benchmarking. Switching preserves saved text in the same browser. Return to Q8 with `./Gemma.command --model q8`. A local `.runtime/use-safari` marker makes both launchers open Safari on this Mac. Browser histories are separate even at the same address.
+* **Stop.command** releases the engine and memory. Closing a browser tab leaves it running. Stop before starting **QAT.command** or benchmarking. Switching preserves saved text in the same browser. Return to Q8 with `./Gemma.command --model q8`. A local `.runtime/use-safari` marker makes the launchers open Safari on this Mac. Browser histories are separate even at the same address.
 * 65,536 tokens include the reply and chat markers. Long first reads can take minutes. For more headroom try `./Gemma.command --context 32768` or `16384`. The launcher rejects overlong prompts and never silently switches models. If memory protection stops a run, close other large apps and retry with a shorter context.
-* To keep an existing client, use the OpenAI-compatible base `http://127.0.0.1:8765/v1`, model `gemma-4-26b-a4b-q8` or `gemma-4-26b-a4b-qat`, and `--no-browser`. No API key is configured. Send the same complete history on each turn. The integrated browser client manages disk snapshots. The upstream monitor is at [/monitor](http://127.0.0.1:8765/monitor).
+* To keep an existing client, use the OpenAI-compatible base `http://127.0.0.1:8765/v1`, model `gemma-4-26b-a4b-q8`, `gemma-4-26b-a4b-qat` or `gemma-4-26b-a4b-iq4`, and `--no-browser`. No API key is configured. Send the same complete history on each turn. The integrated browser client manages disk snapshots. The upstream monitor is at [/monitor](http://127.0.0.1:8765/monitor).
 
 ## Correct a message
 
@@ -49,7 +55,7 @@ With a default file, matching system instructions of at least 256 tokens can als
 
 The live engine reuses a matching token prefix including prior replies. The chat footer shows the number reused. Editing early text or changing a system prompt can invalidate everything that follows. The exact prefix matters even for invisible Gemma control tokens.
 
-For saved browser chats the page checkpoints after a completed turn at 1,024 tokens, then roughly every 4,096 additional tokens. A later request after switching chats or reloading restores a matching checkpoint, then reads the remainder. Q8, QAT and each context size have separate snapshots. A missing snapshot falls back to the browser transcript. Use one tab and the same browser profile to avoid competing history updates.
+For saved browser chats the page checkpoints after a completed turn at 1,024 tokens, then roughly every 4,096 additional tokens. A later request after switching chats or reloading restores a matching checkpoint, then reads the remainder. Q8, QAT, IQ4 and each context size have separate snapshots. A missing snapshot falls back to the browser transcript. Use one tab and the same browser profile to avoid competing history updates.
 
 Chat text stays in browser local storage, which has a quota and can be cleared. Copy important work elsewhere. Snapshots contain sensitive model state and token IDs. They are ordinary local files. Completed snapshots share a 4 GiB limit, newest first, with extra temporary space during writes. Deleting a conversation in the page removes its saved snapshots across models. Clearing browser storage alone leaves snapshots on disk. Stop Gemma before manually clearing the snapshots folder. Do not expose the unauthenticated server to a network.
 

@@ -14,7 +14,7 @@ from urllib.request import build_opener, ProxyHandler
 from urllib.error import URLError
 
 from guard import Guard, shutdown
-from models import DATA, ENGINE, MODELS, POLY, PORT, RUN, assistant, build_id, installed, save
+from models import ASSISTANTS, DATA, ENGINE, MODELS, POLY, PORT, RUN, assistant, build_id, installed, save
 
 URL = f"http://127.0.0.1:{PORT}"
 HTTP = build_opener(ProxyHandler({}))
@@ -53,7 +53,7 @@ def daily(key, context, baseline):
     if baseline:
         return {}
     options = {}
-    if (RUN / key / "assistant.gguf").exists():
+    if key in ASSISTANTS and (RUN / key / "assistant.gguf").exists():
         options["window"] = 2 if key == "q8" else 4
     if SYSTEM.is_file():
         options["prefix_dir"] = DATA / "prefixes" / key / str(context)

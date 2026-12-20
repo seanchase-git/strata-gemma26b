@@ -49,7 +49,9 @@ setImmediate(async () => {
   select("form textarea").value = "story";
   await vm.runInContext("generate(false)", context);
   assert.deepEqual(sent.messages, [{role:"system",content:copied},{role:"user",content:"story"}]);
-  assert.equal(sent.temperature, .9);
+  assert.equal(sent.temperature, 1);
+  assert.equal(sent.min_p, .05);
+  assert.equal(sent.repetition_penalty, 1.05);
   assert.equal(sent.top_k, 64);
   assert.equal(sent.top_p, .95);
   assert.equal(sent.reasoning_effort, "none");

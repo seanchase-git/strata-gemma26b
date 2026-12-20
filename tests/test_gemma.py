@@ -52,8 +52,22 @@ class Local(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "critical"):
                 guard.Guard().check()
 
+    def test_iq4_profile(self):
+        with patch.multiple(gemma, RUN=self.root, DATA=self.root, SYSTEM=self.root/"system.txt"):
+            (self.root/"iq4").mkdir()
+            (self.root/"iq4/assistant.gguf").touch()
+            (self.root/"system.txt").touch()
+            self.assertEqual(gemma.daily("iq4", 65536, False),
+                             dict(prefix_dir=self.root/"prefixes/iq4/65536"))
+            with self.assertRaises(ValueError):
+                gemma.config("iq4", "model", 65536, window=2)
+            cfg = gemma.config("iq4", "model", 65536)
+            self.assertIn("--no-draft", cfg["args"])
+            self.assertEqual(cfg["model_name"], "gemma-4-26b-a4b-iq4")
+            self.assertEqual(cfg["tokenizer"], str(self.root/"iq4/tokenizer"))
+
     def test_mtp_windows(self):
-        for key in models.MODELS:
+        for key in models.ASSISTANTS:
             default = gemma.config(key, "model", 65536)
             self.assertIn("--no-draft", default["args"])
             self.assertFalse(default["mtp"])
@@ -143,7 +157,11 @@ class Local(unittest.TestCase):
         cache_policy.maintain(folder, name, limit=2)
         self.assertFalse(old.exists())
         self.assertEqual(len(list(cache_policy.snapshots(self.root))), 2)
+        iq4 = self.root / "iq4/65536"
+        iq4.mkdir(parents=True)
+        (iq4 / name).write_bytes(b"3")
         cache_policy.maintain(folder, name, delete=True)
+        self.assertFalse((iq4 / name).exists())
         self.assertFalse(list(cache_policy.snapshots(self.root)))
         self.assertEqual(private.read_text(), "leave me")
         for bad in ["../"+name, name+"\n", "chat-x.bin", "", None]:

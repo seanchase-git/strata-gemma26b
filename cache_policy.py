@@ -25,7 +25,7 @@ def cache_template(text):
 def snapshots(root):
     for path in root.glob("*/*/chat-*.bin"):
         if (SNAPSHOT.fullmatch(path.name) and path.parent.name in {"16384", "32768", "65536"}
-                and path.parent.parent.name in {"q8", "qat"}
+                and path.parent.parent.name in {"q8", "qat", "iq4"}
                 and not any(p.is_symlink() for p in (path, path.parent, path.parent.parent))
                 and path.is_file()):
             yield path

@@ -70,6 +70,8 @@ def prepare(key):
     m = MODELS[key]
     path = DATA / "models" / m.name
     local = Path.home() / ".lmstudio/models" / m.repo / m.name
+    if key == "iq4" and (Path.home() / "Models/gemma4-26b" / m.name).is_file():
+        local = Path.home() / "Models/gemma4-26b" / m.name
     if not path.exists() and local.is_file() and local.stat().st_size == m.size:
         print(f"Checking existing {key.upper()} weights…")
         if sha(local) == m.digest:
@@ -90,6 +92,8 @@ def main():
     parser.add_argument("--assistants", action="store_true", help="only fetch optional MTP weights")
     args = parser.parse_args()
     if args.assistants:
+        if args.model != "both" and args.model not in ASSISTANTS:
+            parser.error("No assistant configured for this model")
         for key, model in ASSISTANTS.items():
             if args.model in ("both", key):
                 (RUN/key).mkdir(exist_ok=True)
@@ -105,9 +109,9 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (RUN / "default.json").unlink(missing_ok=True)
         build()
-        for key in MODELS if args.model == "both" else [args.model]:
+        for key in ("q8", "qat") if args.model == "both" else [args.model]:
             prepare(key)
-        default = "qat" if args.model == "qat" else "q8"
+        default = "q8" if args.model == "both" else args.model
         save(RUN / "default.json", {"model": default, "build": build_id()})
     print("Ready. Double-click Gemma.command to start.")
 

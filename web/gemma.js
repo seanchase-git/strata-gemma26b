@@ -208,7 +208,8 @@ async function stream(messages, signal, piece) {
   const response = await fetch("/v1/chat/completions", {
     method: "POST", headers: {"Content-Type": "application/json"}, signal,
     body: JSON.stringify({messages, stream:true, stream_options:{include_usage:true},
-                          reasoning_effort:"none", temperature:0.9, top_p:0.95, top_k:64, max_tokens:0})
+                          reasoning_effort:"none", temperature:1.0, top_p:0.95, top_k:64,
+                          min_p:0.05, repetition_penalty:1.05, max_tokens:0})
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));

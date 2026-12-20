@@ -32,6 +32,10 @@ MODELS = {
                 "10f3b41bcf8d3047f4e136e7197ffc2dd1654c9d",
                 "google_gemma-4-26B-A4B-it-Q8_0.gguf", 26859861120,
                 "1bb7fdb37fbd542ba972b3eb83ae87752bb9063aff560402e0e2f64235c85226"),
+    "iq4": Model("bartowski/google_gemma-4-26B-A4B-it-GGUF",
+                 "10f3b41bcf8d3047f4e136e7197ffc2dd1654c9d",
+                 "google_gemma-4-26B-A4B-it-IQ4_XS.gguf", 14205004928,
+                 "86f0f6ca5f622bca4506f7849eee3459d0cac867b919630132145efd452ee8b9"),
     "qat": Model("google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
                  "d1c082be9cf3c8a514acf63b8761f4b41935842e",
                  "gemma-4-26B_q4_0-it.gguf", 14439363584,
@@ -87,6 +91,8 @@ ASSISTANTS = {
 
 
 def assistant(key):
+    if key not in ASSISTANTS:
+        raise ValueError(f"No assistant configured for {key.upper()}")
     m = ASSISTANTS[key]
     path = RUN / key / "assistant.gguf"
     if not path.is_file() or path.stat().st_size != m.size or sha(path) != m.digest:
