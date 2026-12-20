@@ -9,3 +9,8 @@ Compare constrained and resident generation and repeat measurements on target ha
 
 ## Log
 - 2026-12-19 — Keep the pinned third-party checkout and build under .runtime and store weights and expert profiles under Application Support.
+- 2026-12-19 — Q8 remains the default with an explicit QAT launcher. The Mac running the benchmark supplies the recommendation. Leave the user's existing inference services untouched.
+- 2026-12-19 — The bundled PolyStrata page was a monitor. Retain it at /monitor and serve a small local text client at the root. Match the fiction test and interactive sampler at temperature 0.9, top-p 0.95 and top-k 64.
+- 2026-12-19 — Preserve Gemma's empty thinking markers in replayed assistant history. Keep a live prefix plus disk snapshots for longer chats, separated by model and context. Limit completed snapshots to 4 GiB across both.
+- 2026-12-19 — Keep FP16 KV. Add a tiled Metal path for 512-wide global prompt attention after profiling the scalar fallback. Test against a CPU reference. Limit the prefill workspace on larger hosts to the 16 GiB default.
+- 2026-12-19 — Disable speculative expert reads on Q8. Leave joined reads as a benchmark option because fewer calls did not reliably translate to more tokens per second.

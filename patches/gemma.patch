@@ -1,0 +1,287 @@
+diff --git a/engine/metal/src/poly/attention.cpp b/engine/metal/src/poly/attention.cpp
+index 9371387..0725ff7 100644
+--- a/engine/metal/src/poly/attention.cpp
++++ b/engine/metal/src/poly/attention.cpp
+@@ -304,6 +304,31 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
+                   bool whole,Kvq8 kq,Kvq8 vq,uint16_t*,uint16_t*,size_t,const float* sinks,float* ml_out,
+                   const AttnBias* bias) {
+     if(bias) throw std::invalid_argument("Metal attention has no bias by distance (Inkling 2)");
++    // Global Gemma prefill has 512-wide heads. Keep the original kernel for
++    // decode, sliding windows, unsupported devices and non-dense KV layouts.
++    if(dim==512 && rows>=8 && pos>=0 && !whole && !window && !ring && !ml_out && !sinks &&
++       !kq.codes && !vq.codes && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
++       !std::getenv("GEMMA_SCALAR")) {
++        static const bool ready=[] {
++            std::string error;
++            const bool ok=gpu::metal::pipeline("poly_flash_mma",flash_mma_source().c_str(),
++                                               "gemma_global_512",error)!=nullptr;
++            std::fprintf(stderr,"Gemma global 512 prefill: %s\n",ok?"Metal MMA":"scalar fallback");
++            return ok;
++        }();
++        if(ready) {
++            Args a; a.p[0]=q; a.p[1]=k; a.p[2]=v; a.p[3]=out;
++            a.dim=dim; a.heads=heads; a.kv=kv; a.pos=pos; a.rows=rows; a.scale=scale;
++            const size_t bytes=sizeof(float)*size_t(rows)*heads*dim;
++            const gpu::metal::Access access[]={gpu::metal::Access::R,gpu::metal::Access::R,
++                                              gpu::metal::Access::R,gpu::metal::Access::W};
++            const size_t sizes[]={bytes,0,0,bytes};
++            metal_detail::dispatch("poly_flash_mma",flash_mma_source(),"gemma_global_512",a,s,
++                                   {uint32_t(heads),uint32_t((rows+7)/8),1},128u,
++                                   {a.p,4,true,nullptr,access,sizes});
++            return;
++        }
++    }
+     const bool common_ok=(dim==64 || dim==128 || dim==256) && !sinks && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
+                          (!kq.codes || ((!kq.rs || kq.rs==size_t(kv)*dim) && (!vq.rs || vq.rs==size_t(kv)*dim)));
+     if(!common_ok || rows<=0) {
+diff --git a/engine/metal/src/poly/flash_mma.metal b/engine/metal/src/poly/flash_mma.metal
+index effe4b3..f020bf9 100644
+--- a/engine/metal/src/poly/flash_mma.metal
++++ b/engine/metal/src/poly/flash_mma.metal
+@@ -1008,3 +1008,88 @@ kernel void poly_flash_128_mma(constant Args& a [[buffer(0)]],
+ 
+ template [[host_name("poly_flash_128_mma_0")]] kernel decltype(poly_flash_128_mma<false>) poly_flash_128_mma<false>;
+ template [[host_name("poly_flash_128_mma_1")]] kernel decltype(poly_flash_128_mma<true>) poly_flash_128_mma<true>;
++
++// Gemma 4 global, causal, dense FP16 KV only. One threadgroup computes eight
++// query rows for a single head. Four SIMD groups split keys for QK, then split
++// output channels for PV. Keep the running maximum and denominator in FP32.
++kernel void gemma_global_512(constant Args& a [[buffer(0)]],
++                             uint2 group [[threadgroup_position_in_grid]],
++                             uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup half query[8][520];
++    threadgroup float scores[8][32], maxima[8], sums[8], scale[8][8];
++    threadgroup half weights[8][32];
++    threadgroup float result[4][64];
++    const uint sg = tid / 32, lane = tid % 32, h = group.x, row = group.y * 8;
++    const uint stride = uint(a.kv) * 512, head = h / uint(a.heads / a.kv);
++    const uint valid = min(8u, uint(a.rows) - row);
++    const uint end = uint(a.pos) + row + valid;
++    device const float* q = static_cast<device const float*>(a.p[0]);
++    device const half* k = static_cast<device const half*>(a.p[1]) + head * 512;
++    device const half* v = static_cast<device const half*>(a.p[2]) + head * 512;
++    device float* o = static_cast<device float*>(a.p[3]);
++    for (uint i = 0; i < 8; ++i) {
++        const uint src = ((row+i)*uint(a.heads)+h)*512;
++        for (uint d = tid; d < 512; d += 128)
++            query[i][d] = i < valid ? half(q[src+d]) : half(0);
++    }
++    if (tid < 64) scale[tid/8][tid%8] = 0;
++    if (tid < 8) { maxima[tid] = -INFINITY; sums[tid] = 0; }
++    simdgroup_float8x8 out[16];
++    for (int j = 0; j < 16; ++j) out[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint base = 0; base < end; base += 32) {
++        // Shift the last short tile into bounds. Mask its repeated keys below.
++        const uint start = min(base + sg*8, end-8);
++        simdgroup_float8x8 dot = make_filled_simdgroup_matrix<float,8,8>(0.f);
++        for (uint d = 0; d < 512; d += 8) {
++            simdgroup_half8x8 mq, mk;
++            simdgroup_load(mq, &query[0][d], 520);
++            simdgroup_load(mk, k + start*stride+d, stride, ulong2(0), true);
++            simdgroup_multiply_accumulate(dot, mq, mk, dot);
++        }
++        simdgroup_store(dot, &scores[0][sg*8], 32);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const uint lower = base + (lane/8)*8;
++        const uint key = min(lower, end-8) + lane%8;
++        for (uint i = sg; i < 8; i += 4) {
++            const bool keep = key >= lower && key <= uint(a.pos)+row+i;
++            const float x = keep ? scores[i][lane]*a.scale : -INFINITY;
++            const float old = maxima[i], m = max(old, simd_max(x));
++            const float alpha = exp(old - m);
++            const float p = keep ? exp(x - m) : 0.f;
++            const float z = sums[i]*alpha + simd_sum(p);
++            weights[i][lane] = half(p);
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++            if (!lane) { scale[i][i] = alpha; maxima[i] = m; sums[i] = z; }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        simdgroup_float8x8 rebase;
++        simdgroup_load(rebase, &scale[0][0], 8);
++        for (int j = 0; j < 16; ++j) {
++            simdgroup_float8x8 temp;
++            simdgroup_multiply(temp, rebase, out[j]);
++            out[j] = temp;
++        }
++        for (uint t = 0; t < 32 && base+t < end; t += 8) {
++            simdgroup_half8x8 prob;
++            simdgroup_load(prob, &weights[0][t], 32);
++            const uint off = min(base+t, end-8)*stride + sg*128;
++            for (int j = 0; j < 16; ++j) {
++                simdgroup_half8x8 mv;
++                simdgroup_load(mv, v + off + j*8, stride);
++                simdgroup_multiply_accumulate(out[j], prob, mv, out[j]);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    for (uint j = 0; j < 16; ++j) {
++        simdgroup_store(out[j], &result[sg][0], 8);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        for (uint idx = lane; idx < valid*8; idx += 32) {
++            const uint dest = ((row+idx/8)*uint(a.heads)+h)*512 + sg*128 + j*8 + idx%8;
++            o[dest] = result[sg][idx]/sums[idx/8];
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++}
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index ac6c609..3facf59 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -12989,7 +12989,12 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
+         thread_local Fds raw;
+         auto it = raw.fd.find(v->path);
+         if (it == raw.fd.end()) it = raw.fd.emplace(v->path, open_uncached(v->path.c_str())).first;
+-        if (it->second >= 0 && read_uncached(it->second, dst, off, n)) return true;
++        if (it->second >= 0 && read_uncached(it->second, dst, off, n)) {
++            raw_bytes_.fetch_add(n, std::memory_order_relaxed);
++            raw_reads_.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
++        fallback_bytes_.fetch_add(n, std::memory_order_relaxed);
+     }
+     auto it = mine.fd.find(v->path);
+     if (it == mine.fd.end()) it = mine.fd.emplace(v->path, ::open(v->path.c_str(), O_RDONLY | O_CLOEXEC)).first;
+@@ -13004,7 +13009,10 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
+ }
+ 
+ const Stats& Engine::stats() const {
+-    all_stats_ = stats_;   // the tokens are counted once
++    all_stats_ = stats_;
++    all_stats_.raw_bytes = raw_bytes_.load(std::memory_order_relaxed);
++    all_stats_.raw_reads = raw_reads_.load(std::memory_order_relaxed);
++    all_stats_.fallback_bytes = fallback_bytes_.load(std::memory_order_relaxed);   // the tokens are counted once
+     all_stats_.warm_pin_swaps = warm_pin_swaps_.load(std::memory_order_relaxed);
+     all_stats_.htod_bytes += swap_htod_bytes_.load(std::memory_order_relaxed);
+     all_stats_.htod_count += swap_htod_count_.load(std::memory_order_relaxed);
+@@ -13855,7 +13863,9 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
+ 
+     // the next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well
+     const bool was_off = prefetch_k_ == 0;
+-    prefetch_k_ = 8;
++    // With a small uncached pool, wrong guesses consume the same disk bandwidth
++    // as useful experts. Demand-only still uses the parallel worker queue.
++    prefetch_k_ = pool_uncached_ && std::getenv("GEMMA_DEMAND_ONLY") ? 0 : 8;
+     // Lazy activation after graphs were recorded with prefetch_k_ == 0: invalidate stale head recordings
+     // so moe_router() re-captures the next-layer ahead copy into h_ahead_.
+     if (was_off && (!rec_made_.empty() || !step_used_.empty())) {
+@@ -14394,10 +14404,14 @@ void Engine::pool_enqueue_locked(const Layer& L, size_t e, int32_t s, bool first
+     const std::pair<uint8_t*, const uint8_t*> part[3] = {{p, L.exp_gate + e * L.gu_stride},
+                                                          {p + L.gu_bytes, L.exp_up + e * L.u_stride},
+                                                          {p + L.gu2(), L.exp_down + e * L.d_bytes}};
+-    const size_t bytes[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
++    // Gemma stores gate and up together. Keep workers parallel across experts.
++    const bool join = pool_uncached_ && L.gu_stride == L.gu2() && L.u_stride == L.gu_stride &&
++                      L.exp_gate + L.gu_bytes == L.exp_up && std::getenv("GEMMA_JOIN_READS");
++    const size_t bytes[3] = {join ? L.gu2() : L.gu_bytes, join ? 0 : L.u_bytes, L.d_bytes};
+     // pieces of the larger experts grow so that each matrix takes at most a third of jobs
+     const size_t most = (std::max({bytes[0], bytes[1], bytes[2]}) + kMost / 3 - 1) / (kMost / 3);
+-    const size_t piece = std::max(size_t(256) << 10, (most + 4095) / 4096 * 4096);
++    const size_t piece = join ? std::max(L.gu2(), L.d_bytes) :
++                                  std::max(size_t(256) << 10, (most + 4095) / 4096 * 4096);
+     PoolJob jobs[kMost];
+     int n = 0;
+     for (int k = 0; k < 3; ++k)
+@@ -14613,8 +14627,10 @@ const uint8_t* Engine::pool_has(int il, int e) const {
+ 
+ void Engine::pool_read(const Layer& L, PoolRead& r) {
+     uint8_t* p = pool_at((size_t) r.s);
+-    r.ok = read_file(p, L.exp_gate + r.e * L.gu_stride, L.gu_bytes) &&
+-           read_file(p + L.gu_bytes, L.exp_up + r.e * L.u_stride, L.u_bytes) &&
++    const bool join = pool_uncached_ && L.gu_stride == L.gu2() && L.u_stride == L.gu_stride &&
++                      L.exp_gate + L.gu_bytes == L.exp_up && std::getenv("GEMMA_JOIN_READS");
++    r.ok = read_file(p, L.exp_gate + r.e * L.gu_stride, join ? L.gu2() : L.gu_bytes) &&
++           (join || read_file(p + L.gu_bytes, L.exp_up + r.e * L.u_stride, L.u_bytes)) &&
+            read_file(p + L.gu2(), L.exp_down + r.e * L.d_bytes, L.d_bytes);
+ }
+ 
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index a7deac2..c9f0698 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -390,6 +390,7 @@ struct Layer {
+ /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
+ /// (gpu_experts, cpu_experts), and in a prompt batch from the cache or the staging buffer (batch_*).
+ struct Stats {
++    uint64_t raw_bytes = 0, fallback_bytes = 0, raw_reads = 0;
+     int64_t tokens = 0, gpu_experts = 0, cpu_experts = 0, batch_cached = 0, batch_staged = 0;
+     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
+     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
+@@ -3007,6 +3008,7 @@ protected:
+     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
+     bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
+     size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the GGUF slots take
++    mutable std::atomic<uint64_t> raw_bytes_{0}, fallback_bytes_{0}, raw_reads_{0};
+     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
+     bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)
+     int stage_uncached_env_ = -1;         ///< STRATA_POLY_STAGE_UNCACHED (-1=auto, 0=off, 1=on)
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index bcdce1b..1b0cb2e 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -6094,6 +6094,12 @@ int serve(Session& ss) {
+         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
+         const long long hits = now.gpu_experts - before.gpu_experts;
+         const long long misses = now.cpu_experts - before.cpu_experts;
++        std::fprintf(stderr, "GEMMA_IO %llu %llu %llu %lld %lld %lld %lld\n",
++                     (unsigned long long)(now.raw_bytes - before.raw_bytes),
++                     (unsigned long long)(now.raw_reads - before.raw_reads),
++                     (unsigned long long)(now.fallback_bytes - before.fallback_bytes), hits, misses,
++                     (long long)(now.tail_experts - before.tail_experts),
++                     (long long)(now.deferred_experts - before.deferred_experts));
+         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
+                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
+                     (long long) r.resume, hits, hits + misses, (long long) r.read);
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 34b893e..a6dce9e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -9181,6 +9181,16 @@ class Service:
+             return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
+         if slot != "0":
+             return error(400, "this server has one slot: 0")
++        from serve.gemma_cache import SNAPSHOT, maintain
++        if not isinstance(filename, str) or not SNAPSHOT.fullmatch(filename):
++            return error(400, "Invalid Gemma snapshot name")
++        if action == "delete":
++            try:
++                with self.fifo:
++                    maintain(self.slot_save_path, filename, delete=True)
++                return 200, {"deleted": True}
++            except OSError as e:
++                return error(500, str(e))
+         if action not in ("save", "restore"):
+             return error(400, "action must be save or restore")
+         why = slot_filename_problem(filename)
+@@ -9219,6 +9229,12 @@ class Service:
+                         r = session_file(self, action, path, SessionRefused)
+                     else:
+                         r = self.engine.session_file(action, path)
++                    if action == "save":
++                        maintain(self.slot_save_path, filename)
++                    elif action == "restore":
++                        os.utime(path, follow_symlinks=False)
++                except OSError as e:
++                    return error(500, str(e))
+                 except SessionRefused as e:
+                     body = error(e.status, str(e))
+                     body[1]["error"]["kind"] = e.kind
+@@ -14829,11 +14845,12 @@ def make_handler(svc: Service):
+                 if self._authorized():
+                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
+                 return
+-            if path == "" or (path == "/api-monitor" and svc.api_monitor):
+-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
++            if path in ("", "/monitor") or (path == "/api-monitor" and svc.api_monitor):
++                page = {"": "gemma.html", "/monitor": "index.html"}.get(path, "monitor.html")
++                body = (ROOT / "serve" / "web" / page).read_bytes()
+                 self.send_response(200)
+                 self.send_header("Content-Type", "text/html; charset=utf-8")
+-                if not path:
++                if path != "/api-monitor":
+                     self.send_header("Content-Security-Policy", PAGE_CSP)     # the page has no frames
+                 self.send_header("Content-Length", str(len(body)))
+                 self.end_headers()
